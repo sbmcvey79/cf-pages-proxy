@@ -72,58 +72,7 @@ function rewriteUrl(url, base) {
   }
 }
 
-function monkeyPatch(baseUrl) {
-  // Injected into every proxied page as the first <head> script.
-  // Overrides fetch() and XHR so JS-initiated requests also go through the proxy.
-  return `<script>(function(){
-  var P=${JSON.stringify(PROXY_PREFIX)},B=${JSON.stringify(baseUrl)};
-  function px(u){
-    if(!u)return u;
-    var s=String(u);
-    if(s.startsWith(P)||s.startsWith('data:')||s.startsWith('blob:')||
-       s.startsWith('javascript:')||s.startsWith('#'))return s;
-    try{
-      var a=new URL(s,B).href;
-      if(a.startsWith(location.origin+P))return s;
-      return P+'?url='+encodeURIComponent(a);
-    }catch(e){return s;}
-  }
-  // Override fetch
-  var _f=window.fetch.bind(window);
-  window.fetch=function(input,init){
-    try{
-      if(input&&typeof input==='object'&&input.url){
-        input=new Request(px(input.url),input);
-      } else {
-        input=px(String(input));
-      }
-    }catch(e){}
-    return _f(input,init);
-  };
-  // Override XMLHttpRequest
-  var _o=XMLHttpRequest.prototype.open;
-  XMLHttpRequest.prototype.open=function(m,u){
-    var args=Array.from(arguments);
-    try{args[1]=px(String(u));}catch(e){}
-    return _o.apply(this,args);
-  };
-  // Override history pushState/replaceState so SPA navigation stays in proxy
-  function wrapHistory(m){
-    var _m=history[m];
-    history[m]=function(state,title,url){
-      if(url){try{url=px(String(url));}catch(e){}}
-      return _m.call(this,state,title,url);
-    };
-  }
-  wrapHistory('pushState');
-  wrapHistory('replaceState');
-}());</script>`;
-}
-
 function rewriteHtml(html, baseUrl) {
-  // Strip headers that would block our injected scripts or proxy framing
-  // (handled at response level — see stripHeaders below)
-
   // href / src / action attributes
   html = html.replace(/(\s(?:href|src|action))="([^"]*)"/gi, (_, attr, url) =>
     `${attr}="${rewriteUrl(url, baseUrl)}"`
@@ -141,9 +90,6 @@ function rewriteHtml(html, baseUrl) {
     }).join(', ');
     return `${attr}="${rewritten}"`;
   });
-
-  // Inject monkey-patch as first thing in <head> (before any site scripts run)
-  html = html.replace(/(<head[^>]*>)/i, `$1${monkeyPatch(baseUrl)}`);
 
   // Inject the proxy toolbar into <body>
   const origin = (() => { try { return new URL(baseUrl).origin; } catch { return baseUrl; } })();
