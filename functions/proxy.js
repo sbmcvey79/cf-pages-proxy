@@ -1,5 +1,3 @@
-import { EmailMessage } from "cloudflare:email";
-
 const PROXY_PREFIX = '/proxy';
 const COOKIE_NAME  = '__px_auth';
 const COOKIE_TTL   = 60 * 60 * 24 * 30; // 30 days
@@ -74,7 +72,58 @@ function rewriteUrl(url, base) {
   }
 }
 
+function monkeyPatch(baseUrl) {
+  // Injected into every proxied page as the first <head> script.
+  // Overrides fetch() and XHR so JS-initiated requests also go through the proxy.
+  return `<script>(function(){
+  var P=${JSON.stringify(PROXY_PREFIX)},B=${JSON.stringify(baseUrl)};
+  function px(u){
+    if(!u)return u;
+    var s=String(u);
+    if(s.startsWith(P)||s.startsWith('data:')||s.startsWith('blob:')||
+       s.startsWith('javascript:')||s.startsWith('#'))return s;
+    try{
+      var a=new URL(s,B).href;
+      if(a.startsWith(location.origin+P))return s;
+      return P+'?url='+encodeURIComponent(a);
+    }catch(e){return s;}
+  }
+  // Override fetch
+  var _f=window.fetch.bind(window);
+  window.fetch=function(input,init){
+    try{
+      if(input&&typeof input==='object'&&input.url){
+        input=new Request(px(input.url),input);
+      } else {
+        input=px(String(input));
+      }
+    }catch(e){}
+    return _f(input,init);
+  };
+  // Override XMLHttpRequest
+  var _o=XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open=function(m,u){
+    var args=Array.from(arguments);
+    try{args[1]=px(String(u));}catch(e){}
+    return _o.apply(this,args);
+  };
+  // Override history pushState/replaceState so SPA navigation stays in proxy
+  function wrapHistory(m){
+    var _m=history[m];
+    history[m]=function(state,title,url){
+      if(url){try{url=px(String(url));}catch(e){}}
+      return _m.call(this,state,title,url);
+    };
+  }
+  wrapHistory('pushState');
+  wrapHistory('replaceState');
+}());</script>`;
+}
+
 function rewriteHtml(html, baseUrl) {
+  // Strip headers that would block our injected scripts or proxy framing
+  // (handled at response level — see stripHeaders below)
+
   // href / src / action attributes
   html = html.replace(/(\s(?:href|src|action))="([^"]*)"/gi, (_, attr, url) =>
     `${attr}="${rewriteUrl(url, baseUrl)}"`
@@ -92,6 +141,9 @@ function rewriteHtml(html, baseUrl) {
     }).join(', ');
     return `${attr}="${rewritten}"`;
   });
+
+  // Inject monkey-patch as first thing in <head> (before any site scripts run)
+  html = html.replace(/(<head[^>]*>)/i, `$1${monkeyPatch(baseUrl)}`);
 
   // Inject the proxy toolbar into <body>
   const origin = (() => { try { return new URL(baseUrl).origin; } catch { return baseUrl; } })();
@@ -122,14 +174,36 @@ function rewriteHtml(html, baseUrl) {
   return html;
 }
 
-// ── UI page ────────────────────────────────────────────────────────────────────
+// Strip security headers that would block injected scripts or reveal the proxy
+function stripHeaders(res, contentType) {
+  const headers = new Headers();
+  headers.set('Content-Type', contentType);
+  // Deliberately omitting: Content-Security-Policy, X-Frame-Options,
+  // X-Content-Type-Options, and any CORS headers that would block the proxy
+  for (const [k, v] of res.headers) {
+    const lower = k.toLowerCase();
+    if (
+      lower === 'content-security-policy' ||
+      lower === 'content-security-policy-report-only' ||
+      lower === 'x-frame-options' ||
+      lower === 'cross-origin-opener-policy' ||
+      lower === 'cross-origin-embedder-policy' ||
+      lower === 'cross-origin-resource-policy'
+    ) continue;
+    if (lower === 'content-type') continue; // already set
+    headers.set(k, v);
+  }
+  return headers;
+}
+
+// ── UI page (no ?url param) ────────────────────────────────────────────────────
 
 const UI = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8"/>
   <meta name="viewport" content="width=device-width,initial-scale=1"/>
-  <title>Proxy</title>
+  <title>Proxy — Trontech</title>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet"/>
   <style>
     *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
@@ -146,17 +220,18 @@ const UI = `<!DOCTYPE html>
     button{background:linear-gradient(135deg,var(--accent),var(--accent2));border:none;border-radius:8px;padding:0.8rem;color:#fff;font-family:inherit;font-size:0.95rem;font-weight:600;cursor:pointer;transition:opacity .2s,transform .2s;box-shadow:0 0 24px rgba(0,200,255,.2)}
     button:hover{opacity:.88;transform:translateY(-1px)}
     .note{margin-top:1.2rem;font-size:0.78rem;color:var(--muted);text-align:center;line-height:1.6}
+    a{color:var(--accent);text-decoration:none}
   </style>
 </head>
 <body>
   <div class="card">
-    <h1>⬡ Web Proxy</h1>
+    <h1>Web Proxy</h1>
     <p>Enter a URL to browse through the proxy. A toolbar at the bottom of each page lets you navigate further.</p>
     <form method="GET" action="${PROXY_PREFIX}">
       <input name="url" type="url" placeholder="https://example.com" autofocus required />
       <button type="submit">Go</button>
     </form>
-    <p class="note">Works best on simple pages. JavaScript-heavy sites may behave unexpectedly.</p>
+    <p class="note">Works best on simple pages. JavaScript-heavy sites may behave unexpectedly.<br/><a href="/">← Back to Trontech</a></p>
   </div>
 </body>
 </html>`;
@@ -192,7 +267,7 @@ export async function onRequest({ request, env }) {
     return new Response(UI, { headers: { 'Content-Type': 'text/html;charset=UTF-8' } });
   }
 
-  // Validate target is http/https
+  // Validate target is a real http/https URL
   let targetUrl;
   try {
     targetUrl = new URL(target);
@@ -225,7 +300,7 @@ export async function onRequest({ request, env }) {
     const rewritten = rewriteHtml(html, targetUrl.href);
     return new Response(rewritten, {
       status: res.status,
-      headers: { 'Content-Type': 'text/html;charset=UTF-8' },
+      headers: stripHeaders(res, 'text/html;charset=UTF-8'),
     });
   }
 
@@ -241,7 +316,7 @@ export async function onRequest({ request, env }) {
     });
   }
 
-  // Everything else — pass through
+  // Everything else (images, fonts, JS, etc.) — pass through directly
   return new Response(res.body, {
     status: res.status,
     headers: { 'Content-Type': contentType },
