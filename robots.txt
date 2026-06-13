@@ -1,0 +1,5 @@
+User-agent: *
+Disallow: /proxy
+
+User-agent: *
+Allow: /

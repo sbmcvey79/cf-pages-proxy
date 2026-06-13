@@ -1,0 +1,5 @@
+/proxy
+  Cache-Control: no-store, no-cache, must-revalidate
+
+/proxy/*
+  Cache-Control: no-store, no-cache, must-revalidate
